@@ -45,6 +45,18 @@ it('formats overdue schedule alerts without participant data', () => {
  expect(incidentEmail({check:'schedule',kind:'incident',observed_at:'2026-10-15T22:30:00Z',user_id:'private',error:'secret'})).toEqual({subject:'Verastar: schedule — Needs attention',text:'Status: schedule — Needs attention\nTime: 2026-10-15T22:30:00.000Z\nDashboard: https://verastar.papertrellis.com/'})
 })
 
+it('formats the worker and hold alerts with no account or charge data, and no recovery', () => {
+ for (const [check, subject] of [['worker', 'Verastar: a digest worker stopped mid-run'], ['hold', "Verastar: an unresolved charge is blocking a reader's digests"]]) {
+  const mail = incidentEmail({check,kind:'incident',observed_at:'2026-12-01T10:00:00Z',user_id:'private',reservation_id:'secret'})
+  expect(mail.subject).toBe(subject)
+  expect(mail.text).toContain('Alert time: 2026-12-01T10:00:00.000Z')
+  expect(JSON.stringify(mail)).not.toMatch(/private|secret/)
+  expect(() => incidentEmail({check,kind:'recovery',observed_at:'2026-12-01T10:00:00Z'})).toThrow('Invalid alert')
+  expect(() => incidentEmail({check,kind:'incident',observed_at:'nope'})).toThrow('Invalid observation time')
+ }
+ expect(() => incidentEmail({check:'toString',kind:'incident',observed_at:'2026-12-01T10:00:00Z'})).toThrow('Invalid alert')
+})
+
 it('uses recovery observation time and a fixed dashboard URL only', () => {
  const mail=incidentEmail({check:'digest',kind:'recovery',incident_at:'2020-01-01T00:00Z',observed_at:'2026-10-15T23:00:00Z',url:'https://evil.invalid',logs:'secret'})
  expect(mail).toEqual({subject:'Verastar: digest — Recovered',text:'Status: digest — Recovered\nTime: 2026-10-15T23:00:00.000Z\nDashboard: https://verastar.papertrellis.com/'})
