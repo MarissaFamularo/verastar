@@ -198,6 +198,31 @@ async function readLatest(admin, userId) {
   return data?.value || null
 }
 
+// What the pre-claim check needs from each account's saved digest, in one small response:
+// a Map of user_id to a record-shaped brief, or null when the read failed. Loading every
+// whole digest each minute (about 12 MB on 2026-12-01) used worker CPU even with nothing
+// due. A brief only decides who is worth claiming: the run itself is admitted, as before,
+// by a full read after the claim. The fields are what gateFor and pauseMayResume read;
+// `results` carries only whether there are papers. The database does it in one function
+// (20261201190000_digest_briefs.sql) because a PostgREST select of the same JSON paths
+// decompresses each digest once per path (703 ms against 56 ms in production).
+async function readBriefs(admin, userIds) {
+  if (!userIds.length) return new Map()
+  try {
+    const { data, error } = await admin.rpc('digest_briefs', { p_user_ids: userIds })
+    if (error || !Array.isArray(data)) throw new Error(error?.message || 'unexpected response')
+    return new Map(data.map((b) => [b.user_id, {
+      runBy: b.run_by, ranAt: b.ran_at, savedAt: b.saved_at, openedAt: b.opened_at,
+      server: { phase: b.phase }, results: b.has_papers ? [null] : [],
+    }]))
+  } catch (err) {
+    // The caller reads whole digests instead: slower, never a missed morning. Logged so a
+    // lasting failure is visible.
+    console.error(`digest_briefs unavailable, reading full digests: ${String(err?.message || err).slice(0, 200)}`)
+    return null
+  }
+}
+
 // The opening line of an email to this account, or null when the profile turned the
 // greeting off (greetingFor). A profile that cannot be read sends the plain digest; the
 // papers never wait on a hello.
@@ -268,18 +293,30 @@ async function inviteSurveyOutsideDigest(admin, email, now) {
     if (error || !accounts?.length) return
     const graceMs = (30 + SURVEY_EMAIL_GRACE_DAYS) * 86400 * 1000
     const candidates = accounts.filter((a) => !a.day30_survey_emailed_at && now.getTime() - Date.parse(a.created_at) >= graceMs)
+    if (!candidates.length) return
+    // One read each for every candidate (both tables hold at most one row per account here),
+    // not one per account per tick. Either failing sends nothing: a missing schedule or
+    // response would look like a reader to invite.
+    const ids = candidates.map((a) => a.user_id)
+    const { data: responses, error: responsesError } = await admin.from('beta_survey_responses').select('user_id, status').in('user_id', ids).eq('wave', 'day30')
+    if (responsesError || !responses) return
+    const { data: schedules, error: schedulesError } = await admin.from('digest_schedules').select('user_id, enabled, email_digest, paused_at, engaged_at, hour_local, timezone').in('user_id', ids)
+    if (schedulesError || !schedules) return
+    const recordedBy = new Map(responses.map((r) => [r.user_id, r.status]))
+    const scheduleBy = new Map(schedules.map((r) => [r.user_id, r]))
     let sent = 0
     for (const account of candidates) {
       if (sent >= SURVEY_EMAILS_PER_TICK) break
       const userId = account.user_id
-      const { data: response, error: responseError } = await admin.from('beta_survey_responses').select('status').eq('user_id', userId).eq('wave', 'day30').maybeSingle()
-      if (responseError || response?.status) continue
-      const { data: schedule, error: scheduleError } = await admin.from('digest_schedules').select('user_id, enabled, email_digest, paused_at, engaged_at, hour_local, timezone').eq('user_id', userId).maybeSingle()
-      if (scheduleError) continue
+      const schedule = scheduleBy.get(userId) ?? null
+      const recorded = recordedBy.get(userId) ?? null
+      // Everything but the digest history first. That stays one read per remaining account:
+      // a batch of event rows could hit the API's row cap and miss a digest that was sent.
+      if (!surveyEmailDue({ account, schedule, recorded, now })) continue
       const opened = new Date(Date.parse(account.created_at) + 30 * 86400 * 1000).toISOString()
       const { data: digests, error: digestsError } = await admin.from('events').select('ts').eq('user_id', userId).eq('type', 'digest_emailed').gte('ts', opened).limit(1)
       if (digestsError) continue
-      if (!surveyEmailDue({ account, schedule, digestSinceOpen: (digests?.length ?? 0) > 0, now })) continue
+      if (!surveyEmailDue({ account, schedule, recorded, digestSinceOpen: (digests?.length ?? 0) > 0, now })) continue
       const { data: won, error: claimError } = await admin.from('sponsored_accounts').update({ day30_survey_emailed_at: now.toISOString() }).eq('user_id', userId).is('day30_survey_emailed_at', null).select('user_id')
       if (claimError || !won?.length) continue
       sent += 1
@@ -567,17 +604,31 @@ export async function handleDigestRun(req, deps) {
   if (accountsError) return json(503, { ran: false, reason: 'accounts unavailable' })
   const accountById = new Map((accounts || []).map((a) => [a.user_id, a]))
 
+  // Skips the schedule row alone decides, before anything is read from storage.
+  const atCap = (row) => !manual && attemptsToday(row, now) >= ATTEMPTS_PER_DAY
+  const rowSkip = (row) => {
+    if (row.claimed_at && now.getTime() - new Date(row.claimed_at).getTime() < CLAIM_STALE_SECONDS * 1000) return 'already running'
+    if (!manual && row.next_attempt_at && new Date(row.next_attempt_at) > now) return 'retry pending'
+    // Failed/new work remains a cheap skip; only a reported handoff needs its record read.
+    if (atCap(row) && !/^(reading|rank):/.test(row.last_result || '')) return 'attempt cap reached'
+    return null
+  }
+  const active = rows.filter((row) => accountActive(accountById.get(row.user_id), now))
+  // A manual run names one account, so it reads that account's digest whole. So does an
+  // account at its attempt cap: mayFinishAtAttemptCap checks the saved papers.
+  const briefs = manual ? null : await readBriefs(admin, active.filter((row) => !rowSkip(row) && !atCap(row)).map((row) => row.user_id))
+
   let picked = null
   let reason = 'nothing due'
-  for (const row of rows) {
-    if (!accountActive(accountById.get(row.user_id), now)) continue
-    if (row.claimed_at && now.getTime() - new Date(row.claimed_at).getTime() < CLAIM_STALE_SECONDS * 1000) { reason = 'already running'; continue }
-    if (!manual && row.next_attempt_at && new Date(row.next_attempt_at) > now) { reason = 'retry pending'; continue }
-    // Failed/new work remains a cheap skip; only a reported handoff needs its record read.
-    if (!manual && attemptsToday(row, now) >= ATTEMPTS_PER_DAY && !/^(reading|rank):/.test(row.last_result || '')) { reason = 'attempt cap reached'; continue }
+  for (const row of active) {
+    const skip = rowSkip(row)
+    if (skip) { reason = skip; continue }
     let record
-    try { record = await readLatest(admin, row.user_id) } catch { reason = 'storage unavailable'; continue }
-    if (!manual && attemptsToday(row, now) >= ATTEMPTS_PER_DAY && !mayFinishAtAttemptCap(row, record, now)) { reason = 'attempt cap reached'; continue }
+    if (briefs && !atCap(row)) record = briefs.get(row.user_id) ?? null
+    else {
+      try { record = await readLatest(admin, row.user_id) } catch { reason = 'storage unavailable'; continue }
+    }
+    if (atCap(row) && !mayFinishAtAttemptCap(row, record, now)) { reason = 'attempt cap reached'; continue }
     if (!pauseMayResume(row, record, manual)) { reason = PAUSED_REASON; continue }
     const gate = gateFor({ row, record, now, manual, mayRun: true })
     if (!gate.run) { reason = gate.reason; continue }

@@ -56,6 +56,14 @@ function memoryDb({ users = ['A', 'B'], failRpc = {} } = {}) {
         ...(a.p_pause ? { paused_at: new Date().toISOString(), claim_token: null, claimed_at: null } : a.p_clear_pause ? { paused_at: null } : {}) })
       return true
     },
+    // 20261201190000_digest_briefs.sql: the gate's fields only, one row per saved digest.
+    digest_briefs: ({ p_user_ids }) => t.kv
+      .filter((r) => p_user_ids.includes(r.user_id) && r.collection === 'digests' && r.key === 'daily:latest')
+      .map(({ user_id, value }) => {
+        const v = value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+        return { user_id, run_by: v.runBy ?? null, ran_at: v.ranAt ?? null, saved_at: v.savedAt ?? null,
+          opened_at: v.openedAt ?? null, phase: v.server?.phase ?? null, has_papers: Array.isArray(v.results) && v.results.length > 0 }
+      }),
     pubmed_search_claim: () => pubmedBlocked ? null : 'pubmed-token',
     pubmed_search_finish: ({ p_outcome }) => { pubmedBlocked = p_outcome === 'unavailable'; return true },
     beta_digest_observe: () => null,
@@ -1588,6 +1596,57 @@ describe('day-30 survey for readers who get no digest', () => {
     }
     expect(await tick(db)).toHaveLength(0)
   })
+  it('sends nothing when the responses or the schedules cannot be read', async () => {
+    for (const broken of ['beta_survey_responses', 'digest_schedules']) {
+      const db = pausedDb()
+      // Without this failure the account is invited (first test). A lost schedule read would
+      // look like "no schedule", and a lost response like "not answered".
+      const from = db.admin.from
+      db.admin.from = (table) => {
+        const chain = from(table)
+        if (table === broken) {
+          const select = chain.select
+          chain.select = (cols) => {
+            select(cols)
+            if (table === 'beta_survey_responses' || String(cols).startsWith('user_id, enabled, email_digest')) {
+              chain.then = (ok, no) => Promise.resolve({ data: null, error: { message: 'down' } }).then(ok, no)
+            }
+            return chain
+          }
+        }
+        return chain
+      }
+      expect(await tick(db), broken).toHaveLength(0)
+      expect(db.t.sponsored_accounts[0].day30_survey_emailed_at, broken).toBeFalsy()
+    }
+  })
+  it('reads responses and schedules once for all candidates, and digest history only for those otherwise due', async () => {
+    const users = ['A', 'B', 'C', 'D']
+    const db = pausedDb({ users })
+    db.t.beta_survey_responses.push({ user_id: 'A', wave: 'day30', status: 'completed' })
+    db.t.digest_schedules.find((r) => r.user_id === 'B').email_digest = false
+    db.t.digest_schedules.find((r) => r.user_id === 'C').paused_at = null
+    const reads = {}
+    const from = db.admin.from
+    db.admin.from = (table) => {
+      const chain = from(table)
+      const select = chain.select
+      chain.select = (cols) => {
+        const key = table === 'digest_schedules' && !String(cols).startsWith('user_id, enabled, email_digest') ? 'other' : table
+        if (table !== 'events') reads[key] = (reads[key] || 0) + 1
+        return select(cols)
+      }
+      if (table === 'events') {
+        const eq = chain.eq
+        chain.eq = (k, v) => { if (k === 'type' && v === 'digest_emailed') reads.events = (reads.events || 0) + 1; return eq(k, v) }
+      }
+      return chain
+    }
+    const sent = await tick(db)
+    expect(sent.filter((m) => m.subject === 'Five quick questions about Verastar')).toHaveLength(1)
+    expect(events(db, 'day30_survey_emailed').map((e) => e.user_id)).toEqual(['D'])
+    expect(reads).toMatchObject({ beta_survey_responses: 1, digest_schedules: 1, events: 1 })
+  })
   it('a failed send is not retried', async () => {
     const db = pausedDb()
     const { email } = fakeEmail({ fail: true })
@@ -1609,5 +1668,103 @@ describe('day-30 survey for readers who get no digest', () => {
     expect(surveyEmailDue({ account, schedule: { enabled: false, timezone: 'America/New_York', hour_local: 9 }, now })).toBe(true)
     expect(surveyEmailDue({ account, schedule: { enabled: false, timezone: 'America/New_York', hour_local: 13 }, now })).toBe(false)
     expect(surveyEmailDue({ account, schedule: { enabled: false, timezone: 'Asia/Tokyo', hour_local: 6 }, now })).toBe(false) // 02:00 there
+  })
+})
+
+describe('the every-minute check reads small briefs, not whole digests', () => {
+  // Counts full daily:latest reads (readLatest is the only kv select filtered to that key).
+  function countFullReads(db) {
+    const counter = { n: 0 }
+    const from = db.admin.from
+    db.admin.from = (table) => {
+      const chain = from(table)
+      if (table === 'kv') {
+        const eq = chain.eq
+        chain.eq = (k, v) => { if (k === 'key' && v === 'daily:latest') counter.n += 1; return eq(k, v) }
+      }
+      return chain
+    }
+    return counter
+  }
+  const save = (db, user, value) => db.t.kv.push({ user_id: user, collection: 'digests', key: 'daily:latest', value })
+  const now = () => new Date().toISOString()
+  const day = () => localClock(new Date(), TZ).day
+  const doneToday = () => ({ kind: 'daily', runBy: 'scheduler', ranAt: now(), server: { phase: 'done', finishedAt: now() }, results: [{ paper: { id: '1' } }] })
+
+  it('an idle tick makes one brief call and no full reads, however many accounts there are', async () => {
+    const users = Array.from({ length: 45 }, (_, i) => `U${i}`)
+    const db = memoryDb({ users })
+    for (const u of users) save(db, u, doneToday())
+    for (const r of db.t.digest_schedules) Object.assign(r, { last_run_at: now(), delivered_day: day() })
+    const full = countFullReads(db)
+    const out = await (await handleDigestRun(cron(), deps(db).deps)).json()
+    expect(out).toMatchObject({ ran: false, reason: "today's digest already exists" })
+    expect(full.n).toBe(0)
+    expect(db.rpcCalls).toEqual(['digest_briefs'])
+  })
+  it('only the claimed account is read whole, after its claim', async () => {
+    const db = memoryDb({ users: ['A', 'B', 'C'] })
+    save(db, 'A', doneToday())
+    const full = countFullReads(db)
+    const out = await (await handleDigestRun(cron(), deps(db, { run: async () => ({ phase: 'done', papers: 0, read: 0 }) }).deps)).json()
+    expect(out).toMatchObject({ ran: true, user_id: 'B' })
+    expect(full.n).toBe(1)
+    expect(db.rpcCalls.filter((name) => name === 'digest_briefs')).toHaveLength(1)
+  })
+  it('an unfinished run is resumed from its brief even after the day was marked run', async () => {
+    const db = memoryDb({ users: ['A'] })
+    save(db, 'A', { ...doneToday(), server: { phase: 'reading', startedAt: now() } })
+    Object.assign(db.t.digest_schedules[0], { last_run_at: now(), delivered_day: day() })
+    let runs = 0
+    const out = await (await handleDigestRun(cron(), deps(db, { run: async () => { runs += 1; return { phase: 'reading', papers: 0, read: 1 } } }).deps)).json()
+    expect(out.ran).toBe(true)
+    expect(runs).toBe(1)
+  })
+  it('a paused reader who opened the app resumes; one who did not stays paused, with no full read', async () => {
+    const hoursAgo = (h) => new Date(Date.now() - h * 3600_000).toISOString()
+    for (const [openedAt, ran] of [[hoursAgo(1), true], [hoursAgo(80), false], [null, false]]) {
+      const db = memoryDb({ users: ['A'] })
+      save(db, 'A', { ...doneToday(), ranAt: hoursAgo(72), server: { phase: 'done', finishedAt: hoursAgo(72) }, openedAt })
+      Object.assign(db.t.digest_schedules[0], { paused_at: hoursAgo(48), last_run_at: hoursAgo(72) })
+      const full = countFullReads(db)
+      const out = await (await handleDigestRun(cron(), deps(db, { run: async () => ({ phase: 'done', papers: 0, read: 0 }) }).deps)).json()
+      expect(out.ran, String(openedAt)).toBe(ran)
+      if (!ran) { expect(out.reason).toBe('paused: digests unopened'); expect(full.n).toBe(0) }
+    }
+  })
+  it('a digest saved between the brief and the claim stops the run (the full read decides)', async () => {
+    const db = memoryDb({ users: ['A'] })
+    const rpc = db.admin.rpc
+    db.admin.rpc = async (name, args) => {
+      const out = await rpc(name, args)
+      if (name === 'digest_claim') save(db, 'A', doneToday())
+      return out
+    }
+    let runs = 0
+    const out = await (await handleDigestRun(cron(), deps(db, { run: async () => { runs += 1; return { phase: 'done' } } }).deps)).json()
+    expect(out).toMatchObject({ ran: false, reason: "today's digest already exists" })
+    expect(runs).toBe(0)
+    expect(db.t.digest_schedules[0].claim_token).toBe(null)
+  })
+  it('when the brief read fails, it reads whole digests and still runs', async () => {
+    const error = console.error
+    const logged = []
+    console.error = (line) => logged.push(line)
+    try {
+      const db = memoryDb({ users: ['A', 'B'], failRpc: { digest_briefs: true } })
+      save(db, 'A', doneToday())
+      const full = countFullReads(db)
+      const out = await (await handleDigestRun(cron(), deps(db, { run: async () => ({ phase: 'done', papers: 0, read: 0 }) }).deps)).json()
+      expect(out).toMatchObject({ ran: true, user_id: 'B' })
+      expect(full.n).toBe(3) // A and B before the claim, B again after it
+      expect(logged).toHaveLength(1)
+      expect(logged[0]).toContain('digest_briefs unavailable')
+    } finally { console.error = error }
+  })
+  it('a manual run reads its one digest whole and makes no brief call', async () => {
+    const db = memoryDb({ users: ['A', 'B'] })
+    const out = await (await handleDigestRun(manual(), deps(db, { user: { id: 'A' }, run: async () => ({ phase: 'done', papers: 0, read: 0 }) }).deps)).json()
+    expect(out.ran).toBe(true)
+    expect(db.rpcCalls).not.toContain('digest_briefs')
   })
 })
