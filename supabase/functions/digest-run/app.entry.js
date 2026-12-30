@@ -1,6 +1,7 @@
 // Entry for the bundled app modules used by digest-run/index.ts. See scripts/bundle-functions.mjs.
 // The scheduler binds each account through installServerScope (a request scope), never
 // through process-wide setters, so the old configureServer* exports are not bundled.
+export { DOMParser } from 'linkedom'
 export { installServerScope } from '../../../src/lib/serverScope.js'
 export { makeSupabaseStore } from '../../../src/lib/storeSupabase.js'
 export { schedulerMayRun } from '../../../src/lib/digestStore.js'

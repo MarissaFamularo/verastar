@@ -28,7 +28,6 @@
 import { createClient } from '@supabase/supabase-js'
 import Anthropic from '@anthropic-ai/sdk'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { DOMParser } from 'linkedom'
 import * as app from './app.bundle.js'
 import manifest from './app.bundle.manifest.js'
 import { handleDigestRun } from './handler.js'
@@ -40,7 +39,7 @@ import { SERVER_CLIENT_TIMEOUT_MS } from '../_shared/timeouts.js'
 
 // sources.js parses PMC and PubMed XML with the browser's DOMParser; linkedom provides the
 // same surface on Deno.
-;(globalThis as any).DOMParser = DOMParser
+;(globalThis as any).DOMParser = app.DOMParser
 
 // Fail closed unless the loaded bundle was built from the source set its manifest names
 // (BUNDLE_SOURCE_SHA256 is compiled into the bundle) and carries the manifest's versions
