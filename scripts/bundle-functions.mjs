@@ -1,7 +1,7 @@
 // Bundle the app modules the digest-run edge function needs into one file that is deployed
 // WITH the function (supabase/functions/digest-run/app.bundle.js, imported relatively), so
 // the scheduler runs exactly the reviewed local source: no remote URL, no commit pin.
-// npm packages stay external and resolve as explicit npm: specifiers on Deno.
+// The XML parser is bundled; other npm packages remain external for Deno.
 //
 // Also writes app.bundle.manifest.js: the bundle's sha256, a sha256 of every source file
 // that went into it, and the extraction/verification versions and model ids the bundle
@@ -29,8 +29,9 @@ const buildOptions = (define = {}) => ({
   metafile: true,
   format: 'esm',
   platform: 'neutral',
+  mainFields: ['module', 'main'],
   target: 'esnext',
-  external: ['@anthropic-ai/sdk', '@supabase/supabase-js', 'linkedom', 'pdfjs-dist', 'pdfjs-dist/*'],
+  external: ['@anthropic-ai/sdk', '@supabase/supabase-js', 'canvas', 'pdfjs-dist', 'pdfjs-dist/*'],
   logLevel: 'warning',
   minify: true,
   legalComments: 'none',

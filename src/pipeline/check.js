@@ -74,7 +74,7 @@ function missingResults(item) {
   })
 }
 
-export async function checkFindings({ items, model = MODELS.fast, maxTokens }) {
+export async function checkFindings({ items, model = MODELS.fast, maxTokens, retryMissing = true }) {
   assertEvidenceBatch([...new Set((items || []).map(i => String(i.snippet || '')))])
   const out = new Map(
     (items || []).map((i) => [
@@ -120,7 +120,7 @@ export async function checkFindings({ items, model = MODELS.fast, maxTokens }) {
     const middle = Math.ceil(groups.length / 2)
     for (const groupSet of [groups.slice(0, middle), groups.slice(middle)]) {
       const snippets = new Set(groupSet.map(group => group.snippet))
-      const checked = await checkFindings({ items: checkable.filter(item => snippets.has(String(item.snippet))), model, maxTokens })
+      const checked = await checkFindings({ items: checkable.filter(item => snippets.has(String(item.snippet))), model, maxTokens, retryMissing })
       for (const [id, verdict] of checked) out.set(id, verdict)
     }
     return out
@@ -155,10 +155,27 @@ export async function checkFindings({ items, model = MODELS.fast, maxTokens }) {
   }
   const missing = checkable.map((i) => String(i.id)).filter((id) => !matched.has(id))
   for (const id of missing) out.set(id, { verdict: 'unchecked', reason: NO_VERDICT_REASON })
-  if (unmatched.length || missing.length) {
+  // Retry only omitted verdicts, once, using unique short IDs unrelated to paper IDs.
+  // Never guess that a bare paper ID refers to a finding or a caution: both may exist.
+  if (retryMissing && missing.length) {
+    const missingSet = new Set(missing)
+    const retryItems = checkable.filter(item => missingSet.has(String(item.id)))
+      .map((item, index) => ({ ...item, id: String(index + 1) }))
+    try {
+      const retried = await checkFindings({ items: retryItems, model, maxTokens, retryMissing: false })
+      for (let i = 0; i < retryItems.length; i++) {
+        const verdict = retried.get(String(i + 1))
+        if (verdict && verdict.verdict !== 'unchecked') out.set(missing[i], verdict)
+      }
+    } catch {
+      // The initial check remains useful even if the bounded retry fails.
+    }
+  }
+  const unresolved = missing.filter(id => out.get(id)?.verdict === 'unchecked')
+  if (unresolved.length) {
     console.warn(
       `Prose check: ${unmatched.length} verdict id(s) matched no claim [${unmatched.join(', ')}]; ` +
-        `${missing.length} claim(s) got no verdict [${missing.join(', ')}] and render unchecked.`
+        `${unresolved.length} claim(s) got no verdict [${unresolved.join(', ')}] and render unchecked.`
     )
   }
   return out

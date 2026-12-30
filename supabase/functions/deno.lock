@@ -94,8 +94,7 @@
   "workspace": {
     "dependencies": [
       "npm:@anthropic-ai/sdk@0.110.0",
-      "npm:@supabase/supabase-js@2",
-      "npm:linkedom@0.18.13"
+      "npm:@supabase/supabase-js@2"
     ]
   }
 }
